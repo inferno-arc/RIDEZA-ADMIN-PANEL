@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#3f25c9">
+<title>RIDEZA Admin</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top" id="topbar" hidden>
+  <div class="brand">
+    <span class="mark">R</span>
+    <div>
+      <h1>RIDEZA Admin</h1>
+      <small id="admin-email">Loading…</small>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button class="icon-btn" data-a="refresh" title="Refresh" aria-label="Refresh">↻</button>
+    <button class="icon-btn" data-a="logout" title="Logout" aria-label="Logout">⏻</button>
+  </div>
+</header>
+
+<nav id="nav" hidden></nav>
+<main id="page"></main>
+
+<div id="img-modal" class="modal" hidden>
+  <img id="img-full" alt="Document">
+</div>
+<div id="toast" class="toast" role="status"></div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  signOut,
+  onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
+import {
+  getFirestore,
+  collection,
+  getDocs,
+  doc,
+  setDoc,
+  addDoc,
+  deleteDoc,
+  writeBatch,
+  increment,
+  serverTimestamp
+} from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
+
+const ADMIN_UID = "XP7X6IXu6ibQX8uSFETKUttgWdD2";
+const app = initializeApp({
+  apiKey: "AIzaSyApZE9xW2ljjsR5uy1Y_0dA-7v0FMzDJ4U",
+  authDomain: "rideza-560a4.firebaseapp.com",
+  projectId: "rideza-560a4",
+  storageBucket: "rideza-560a4.firebasestorage.app",
+  messagingSenderId: "345535283628",
+  appId: "1:345535283628:web:7c05b7bb3676ca33c0ba09"
+});
+const auth = getAuth(app), db = getFirestore(app);
+
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const money = (n) => "₹" + Math.round((Number(n) || 0) * 100) / 100;
+const fmtDate = (t) => t?.toDate ? t.toDate().toLocaleString("en-IN") : "—";
+const toMs = (t) => t?.toMillis ? t.toMillis() : (t?.seconds ? t.seconds * 1000 : 0);
+const isImg = (v) => String(v ?? "").startsWith("data:image");
+const card = (h) => `<div class="c">${h}</div>`;
+const row = (a, b) => `<div class="row"><span>${a}</span><strong>${b}</strong></div>`;
+const btn = (t, a, id = "", cls = "") => `<button class="btn ${cls}" data-a="${a}" data-id="${esc(id)}">${t}</button>`;
+const badge = (t, cls = "") => `<span class="badge ${cls}">${esc(t)}</span>`;
+const call = (p) => p ? `<a href="tel:${esc(p)}">${esc(p)}</a>` : `<span class="muted">No number</span>`;
+
+const SHOTS = ["photo", "licence", "rc"];
+const DOCS = [...SHOTS, "insurance", "puc", "identity"];
+const OPEN_STATUS = ["Searching", "Rider assigned", "Ride started"];
+const COLLECTIONS = [
+  "users","drivers","driverDocuments","driverUploads","driverWallets",
+  "bookings","bookingContact","customers","coupons","payments",
+  "supportTickets","messages","settings"
+];
+
+let D = {}, denied = [], tab = "home", adminUser = null;
+let riderFilter = "all", rideFilter = "live", ticketFilter = "open";
+let qRider = "", qRide = "", qCust = "";
+let toastTimer, autoTimer = null, autoOn = false, couponPrepick = null;
+
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+/* ===== Data Helpers ===== */
+const riderIds = () => [...new Set([...Object.keys(D.users || {}), ...Object.keys(D.drivers || {})])];
+const allBookings = () => Object.entries(D.bookings || {})
+  .map(([id, b]) => ({ id, ...b }))
+  .sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+const ridesBy = (key, id) => allBookings().filter(b => b[key] === id);
+const since = (days) => {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - days);
+  return allBookings().filter(b => toMs(b.createdAt) >= d.getTime());
+};
+
+function customer(id) {
+  const c = D.customers?.[id] || {};
+  const k = Object.values(D.bookingContact || {}).find(v => v.customerId === id && v.phone) || {};
+  return { name: c.name || k.name || "Customer", phone: c.phone || k.phone || "", email: c.email || "" };
+}
+const customerIds = () => [...new Set([
+  ...Object.keys(D.customers || {}),
+  ...allBookings().map(b => b.customerId).filter(Boolean)
+])];
+
+function rider(id) {
+  const u = D.users?.[id] || {}, r = D.drivers?.[id] || {};
+  const fromRide = ridesBy("driverId", id).find(b => b.driverPhone)?.driverPhone || "";
+  const rated = ridesBy("driverId", id).filter(b => b.rating);
+  const avg = rated.length ? (rated.reduce((s, b) => s + Number(b.rating), 0) / rated.length).toFixed(1) : "—";
+  return {
+    ...r, ...u,
+    name: u.name || r.name || "Rider",
+    approved: !!r.approved,
+    suspended: !!r.suspended,
+    phone: u.phone || r.phone || fromRide || "",
+    pending: Number(D.driverWallets?.[id]?.pending || 0),
+    paid: Number(D.driverWallets?.[id]?.paid || 0),
+    generated: Number(D.driverWallets?.[id]?.generated || 0),
+    avgRating: avg,
+    ratedCount: rated.length
+  };
+}
+const rStatus = (r) => r.suspended ? ["Suspended", "b-bad"] : r.approved ? ["Approved", "b-ok"] : ["Waiting", "b-warn"];
+const bBadge = (s) => s === "Completed" ? "b-ok" : s === "Cancelled" ? "b-bad" : OPEN_STATUS.includes(s) ? "b-blue" : "";
+
+function picks(ids, get, pre = []) {
+  return `<div class="pick-box">${ids.map(id => {
+    const p = get(id);
+    const chk = pre.includes(id) ? "checked" : "";
+    return `<label class="pick"><input type="checkbox" class="who" value="${esc(id)}" ${chk}><span><b>${esc(p.name)}</b> <span class="muted">${esc(p.phone || "No number")}</span></span></label>`;
+  }).join("") || `<p class="muted">Nobody yet</p>`}</div>`;
+}
+const chosen = () => [...document.querySelectorAll(".who:checked")].map(x => x.value);
+
+/* ===== Firestore Load ===== */
+async function load(quiet = false) {
+  denied = [];
+  if (!quiet && !Object.keys(D).length) $("#page").innerHTML = `<div class="empty">Loading RIDEZA data…</div>`;
+  await Promise.all(COLLECTIONS.map(async (n) => {
+    try {
+      const snap = await getDocs(collection(db, n));
+      D[n] = Object.fromEntries(snap.docs.map(d => [d.id, d.data()]));
+    } catch {
+      D[n] = D[n] || {};
+      denied.push(n);
+    }
+  }));
+  show();
+  if (quiet) toast("Updated");
+}
+
+/* ===== Reusable Card Renderers ===== */
+function renderRideCard(b) {
+  const c = customer(b.customerId);
+  const r = b.driverId ? rider(b.driverId) : null;
+  const isOpen = OPEN_STATUS.includes(b.status);
+  const p = b.pickupPoint;
+  const mapUrl = p ? `https://www.google.com/maps?q=${p.lat},${p.lng}` : "";
+  return card(
+    `<div class="card-head">
+      <div><strong>${esc(b.vehicle || "Ride")} · ${money(b.fare)}</strong><div class="muted">${fmtDate(b.createdAt)}</div></div>
+      <div>${badge(b.status, bBadge(b.status))} ${badge(b.payment || "Cash", b.payment === "UPI" ? "b-blue" : "")}</div>
+    </div>` +
+    row("Pickup", esc(b.pickup || "—")) +
+    row("Drop", esc(b.drop || "—")) +
+    row("Distance", (b.km ?? "—") + " km") +
+    row("Commission (10%)", money(b.commission || (b.status === "Completed" ? Math.round((b.fare || 0) * 0.1) : 0))) +
+    row("Customer", `${esc(c.name)} · ${call(c.phone)}`) +
+    (r ? row("Rider", `${esc(r.name)} · ${call(b.driverPhone || r.phone)}`) : "") +
+    (b.driverUpi ? row("Rider UPI", esc(b.driverUpi)) : "") +
+    (b.rating ? row("Rating", "★ " + b.rating) : "") +
+    (b.cancelReason ? row("Cancel reason", esc(b.cancelReason)) : "") +
+    `<div class="btn-row">
+      ${mapUrl ? `<a class="btn btn-light" href="${mapUrl}" target="_blank" rel="noopener">Map</a>` : ""}
+      ${btn("Msg customer", "msg", b.customerId, "btn-ghost")}
+      ${b.driverId ? btn("Msg rider", "msg", b.driverId, "btn-ghost") : ""}
+      ${isOpen ? btn("Cancel ride", "cancelRide", b.id, "btn-bad") : ""}
+    </div>`
+  );
+}
+
+function renderRidersList() {
+  const q = qRider.toLowerCase().trim();
+  const list = riderIds().filter(id => {
+    const r = rider(id);
+    if (riderFilter === "waiting" && (r.approved || r.suspended)) return false;
+    if (riderFilter === "ok" && (!r.approved || r.suspended)) return false;
+    if (riderFilter === "suspended" && !r.suspended) return false;
+    if (riderFilter === "due" && r.pending < 100) return false;
+    if (!q) return true;
+    return [r.name, r.phone, r.vehicle, r.number, r.city, r.upi].some(v => String(v || "").toLowerCase().includes(q));
+  });
+  return list.map(id => {
+    const r = rider(id);
+    const [st, cls] = rStatus(r);
+    const completed = ridesBy("driverId", id).filter(b => b.status === "Completed").length;
+    return card(
+      `<div class="card-head">
+        <div><strong>${esc(r.name)}</strong><div class="muted">${call(r.phone)}</div></div>
+        ${badge(st, cls)}
+      </div>` +
+      row("Vehicle", esc([r.vehicle, r.brand, r.number].filter(Boolean).join(" · ") || "Not added")) +
+      row("City", esc(r.city || "—")) +
+      row("UPI ID", esc(r.upi || "Not added")) +
+      row("Completed rides", completed + ` · ★ ${r.avgRating}`) +
+      row("Commission due", `<span style="color:${r.pending >= 100 ? "var(--red)" : "inherit"}">${money(r.pending)}</span>`) +
+      `<div class="btn-row">
+        ${btn("Details & Docs", "rider", id)}
+        ${btn("Mark Paid", "paid", id, "btn-ok")}
+        ${btn("Message", "msg", id, "btn-light")}
+      </div>`
+    );
+  }).join("") || `<div class="empty">No riders match this filter.</div>`;
+}
+
+function renderRidesList() {
+  const q = qRide.toLowerCase().trim();
+  const list = allBookings().filter(b => {
+    if (rideFilter === "live" && !OPEN_STATUS.includes(b.status)) return false;
+    if (rideFilter === "searching" && b.status !== "Searching") return false;
+    if (["Completed", "Cancelled"].includes(rideFilter) && b.status !== rideFilter) return false;
+    if (!q) return true;
+    const c = customer(b.customerId);
+    const r = b.driverId ? rider(b.driverId) : {};
+    return [b.id, b.pickup, b.drop, b.vehicle, c.name, c.phone, r.name, r.phone].some(v => String(v || "").toLowerCase().includes(q));
+  });
+  return list.slice(0, 60).map(renderRideCard).join("") || `<div class="empty">No rides found.</div>`;
+}
+
+function renderCustomersList() {
+  const q = qCust.toLowerCase().trim();
+  const list = customerIds().filter(id => {
+    const c = customer(id);
+    if (!q) return true;
+    return [c.name, c.phone, c.email].some(v => String(v || "").toLowerCase().includes(q));
+  });
+  return list.map(id => {
+    const c = customer(id);
+    const listR = ridesBy("customerId", id);
+    const done = listR.filter(b => b.status === "Completed");
+    const spent = done.reduce((s, b) => s + Number(b.fare || 0), 0);
+    return card(
+      `<div class="card-head">
+        <div><strong>${esc(c.name)}</strong><div class="muted">${call(c.phone)}${c.email ? " · " + esc(c.email) : ""}</div></div>
+        ${badge(done.length + " done", "b-ok")}
+      </div>` +
+      row("Total / Cancelled", `${listR.length} / ${listR.filter(b => b.status === "Cancelled").length}`) +
+      row("Total spent", money(spent)) +
+      `<div class="btn-row">
+        ${btn("Ride history", "history", id, "btn-light")}
+        ${btn("Message", "msg", id, "btn-ghost")}
+        ${btn("Send coupon", "couponFor", id, "btn-ok")}
+      </div>`
+    );
+  }).join("") || `<div class="empty">No customers found.</div>`;
+}
+
+/* ===== Tabs ===== */
+const TABS = [
+  ["home", "Home"],
+  ["rides", "Rides"],
+  ["riders", "Riders"],
+  ["customers", "Customers"],
+  ["notify", "Notify"],
+  ["coupons", "Coupons"],
+  ["complaints", "Complaints"],
+  ["settings", "Settings"]
+];
+
+const pages = {
+  home() {
+    const bs = allBookings();
+    const completed = bs.filter(b => b.status === "Completed");
+    const cancelled = bs.filter(b => b.status === "Cancelled");
+    const live = bs.filter(b => OPEN_STATUS.includes(b.status));
+    const waiting = riderIds().filter(id => !rider(id).approved && !rider(id).suspended).length;
+    const dueRiders = riderIds().filter(id => rider(id).pending >= 100).length;
+    const totalFare = completed.reduce((s, b) => s + Number(b.fare || 0), 0);
+    const totalComm = completed.reduce((s, b) => s + Number(b.commission || Math.round((b.fare || 0) * 0.1)), 0);
+    const totalPending = Object.values(D.driverWallets || {}).reduce((s, w) => s + Number(w.pending || 0), 0);
+    const totalPaid = Object.values(D.driverWallets || {}).reduce((s, w) => s + Number(w.paid || 0), 0);
+    const openTickets = Object.values(D.supportTickets || {}).filter(t => t.status !== "Solved").length;
+    const activeCust30 = new Set(since(29).map(b => b.customerId).filter(Boolean)).size;
+    const activeRid30 = new Set(since(29).map(b => b.driverId).filter(Boolean)).size;
+
+    const stat = (label, val, cls = "", go = "") =>
+      `<div class="stat ${cls} ${go ? "click" : ""}" ${go ? `data-a="tab" data-id="${go}"` : ""}><small>${label}</small><b>${val}</b></div>`;
+
+    return `
+      <div class="grid">
+        ${stat("Live rides now", live.length, live.length ? "blue" : "", "rides")}
+        ${stat("Waiting approval", waiting, waiting ? "amber" : "", "riders")}
+        ${stat("Open complaints", openTickets, openTickets ? "red" : "", "complaints")}
+        ${stat("Blocked (due ≥₹100)", dueRiders, dueRiders ? "red" : "", "riders")}
+        ${stat("Rides today", since(0).length)}
+        ${stat("Rides (7 days)", since(6).length)}
+        ${stat("Rides (30 days)", since(29).length)}
+        ${stat("Completed / Cancelled", `${completed.length} / ${cancelled.length}`, "green", "rides")}
+        ${stat("Total customers", customerIds().length, "", "customers")}
+        ${stat("Active customers (30d)", activeCust30)}
+        ${stat("Total riders", riderIds().length, "", "riders")}
+        ${stat("Active riders (30d)", activeRid30)}
+        ${stat("Gross fare volume", money(totalFare), "blue")}
+        ${stat("Commission earned", money(totalComm), "green")}
+        ${stat("Pending due (riders)", money(totalPending), totalPending > 0 ? "amber" : "")}
+        ${stat("Commission collected", money(totalPaid), "green")}
+      </div>
+      ${card(`<h3>Quick actions</h3>
+        <div class="btn-row">
+          ${btn("Review waiting riders", "quickWaiting", "", "btn-warn")}
+          ${btn("View live rides", "tab", "rides", "btn-ghost")}
+          ${btn("Send notification", "tab", "notify")}
+          ${btn("Create coupon", "tab", "coupons", "btn-ok")}
+        </div>`)}
+    `;
+  },
+
+  rides() {
+    const fBtn = (k, label) => `<button class="${rideFilter === k ? "on" : ""}" data-a="rideFilter" data-id="${k}">${label}</button>`;
+    return `<div class="filters">
+        ${fBtn("live", "Live")}
+        ${fBtn("searching", "Searching")}
+        ${fBtn("Completed", "Completed")}
+        ${fBtn("Cancelled", "Cancelled")}
+        ${fBtn("all", "All")}
+      </div>
+      <input id="q-ride" placeholder="Search pickup, drop, name, phone, ID…" value="${esc(qRide)}">
+      <div id="list-out">${renderRidesList()}</div>`;
+  },
+
+  riders() {
+    const fBtn = (k, label) => `<button class="${riderFilter === k ? "on" : ""}" data-a="riderFilter" data-id="${k}">${label}</button>`;
+    return `<div class="filters">
+        ${fBtn("all", "All")}
+        ${fBtn("waiting", "Waiting")}
+        ${fBtn("ok", "Approved")}
+        ${fBtn("suspended", "Suspended")}
+        ${fBtn("due", "Due ≥ ₹100")}
+      </div>
+      <input id="q-rider" placeholder="Search name, phone, vehicle, city, UPI…" value="${esc(qRider)}">
+      <div id="list-out">${renderRidersList()}</div>`;
+  },
+
+  customers() {
+    return `<input id="q-cust" placeholder="Search customer name, phone, email…" value="${esc(qCust)}">
+      <div id="list-out">${renderCustomersList()}</div>`;
+  },
+
+  notify() {
+    const sent = Object.entries(D.messages || {})
+      .map(([id, m]) => ({ id, ...m }))
+      .sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt))
+      .slice(0, 30);
+    const toLabel = (to) => {
+      if (to === "riders") return "All Riders";
+      if (to === "customers") return "All Customers";
+      if (D.users?.[to] || D.drivers?.[to]) return "Rider: " + rider(to).name;
+      return "Customer: " + customer(to).name;
+    };
+    return card(`<h3>Send Notification</h3>
+      <div class="btn-row" style="margin:0 0 6px">
+        ${btn("Commission reminder", "tpl", "Please pay your pending RIDEZA commission to keep receiving rides.", "btn-light")}
+        ${btn("Offer / Bonus", "tpl", "Special offer today! Complete 5 rides on RIDEZA to earn a bonus.", "btn-light")}
+        ${btn("Maintenance", "tpl", "RIDEZA will be under brief maintenance soon. Thanks for your patience!", "btn-light")}
+      </div>
+      <textarea id="text" placeholder="Type your message here…"></textarea>
+      <div class="btn-row">
+        ${btn("All Riders", "send", "riders")}
+        ${btn("All Customers", "send", "customers", "btn-ok")}
+        ${btn("Everyone", "send", "both", "btn-warn")}
+        ${btn("Selected below", "send", "picked", "btn-ghost")}
+      </div>`) +
+      card(`<div class="card-head"><h3>Select Riders</h3><div class="btn-row" style="margin:0">${btn("Toggle all", "togglePicks", "r-picks", "btn-light")}</div></div>
+        <div id="r-picks">${picks(riderIds(), rider)}</div>`) +
+      card(`<div class="card-head"><h3>Select Customers</h3><div class="btn-row" style="margin:0">${btn("Toggle all", "togglePicks", "c-picks", "btn-light")}</div></div>
+        <div id="c-picks">${picks(customerIds(), customer)}</div>`) +
+      card(`<h3>Sent History (${sent.length})</h3>` +
+        (sent.map(m => `<div class="row" style="align-items:center">
+          <div>${badge(toLabel(m.to), m.to === "riders" ? "b-blue" : m.to === "customers" ? "b-ok" : "")}
+          <div style="margin-top:4px;font-weight:600">${esc(m.text)}</div>
+          <div class="muted">${fmtDate(m.createdAt)}</div></div>
+          ${btn("Delete", "removeMsg", m.id, "btn-bad")}
+        </div>`).join("") || `<p class="muted">No messages sent yet.</p>`));
+  },
+
+  coupons() {
+    const pre = couponPrepick ? [couponPrepick] : [];
+    const list = Object.entries(D.coupons || {}).map(([id, c]) => ({ id, ...c }));
+    return card(`<h3>Create Coupon</h3>
+      <input id="code" placeholder="Coupon code (e.g. RIDE20)">
+      <input id="off" type="number" min="1" placeholder="Discount amount (₹ off)">
+      <label class="muted">Valid until</label>
+      <input id="until" type="datetime-local">
+      <label class="chk"><input type="checkbox" id="c-notify" checked> Send notification to customers</label>
+      <div class="btn-row">
+        ${btn("Send to all customers", "coupon", "all", "btn-ok")}
+        ${btn("Send to selected", "coupon", "picked")}
+      </div>`) +
+      card(`<h3>Select Customers</h3>${picks(customerIds(), customer, pre)}`) +
+      (list.map(c => {
+        const exp = c.expiresAt?.toDate && c.expiresAt.toDate() < new Date();
+        return card(
+          `<div class="card-head">
+            <div><strong>${esc(c.code || c.id)}</strong> · ${money(c.off)} off<div class="muted">${c.customerId ? "For " + esc(customer(c.customerId).name) : "All customers"}</div></div>
+            ${badge(exp ? "Expired" : "Active", exp ? "b-bad" : "b-ok")}
+          </div>
+          <p>${c.expiresAt ? (exp ? "Expired " : "Valid until ") + fmtDate(c.expiresAt) : "No expiry"}</p>
+          <div class="btn-row">${btn("Delete", "removeCoupon", c.id, "btn-bad")}</div>`
+        );
+      }).join("") || `<div class="empty">No coupons created yet.</div>`);
+  },
+
+  complaints() {
+    const entries = Object.entries(D.supportTickets || {})
+      .map(([id, t]) => ({ id, ...t }))
+      .sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+    const filtered = entries.filter(t => {
+      const solved = t.status === "Solved";
+      if (ticketFilter === "open" && solved) return false;
+      if (ticketFilter === "solved" && !solved) return false;
+      return true;
+    });
+    const fBtn = (k, label) => `<button class="${ticketFilter === k ? "on" : ""}" data-a="ticketFilter" data-id="${k}">${label}</button>`;
+    return `<div class="filters">
+        ${fBtn("open", "Open")}
+        ${fBtn("solved", "Solved")}
+        ${fBtn("all", "All")}
+      </div>` +
+      (filtered.map(t => {
+        const isRider = !!(D.users?.[t.uid] || D.drivers?.[t.uid]);
+        const who = isRider ? rider(t.uid) : customer(t.uid);
+        const solved = t.status === "Solved";
+        return card(
+          `<div class="card-head">
+            <div><strong>${esc(who.name)}</strong> ${badge(isRider ? "Rider" : "Customer", isRider ? "b-blue" : "b-ok")}
+              <div class="muted">${call(who.phone)} · ${fmtDate(t.createdAt)}</div></div>
+            ${badge(solved ? "Solved" : "Open", solved ? "b-ok" : "b-bad")}
+          </div>
+          <p style="color:var(--ink);font-size:14px;margin:8px 0">${esc(t.text)}</p>
+          <div class="btn-row">
+            ${btn("Reply", "msg", t.uid, "btn-ghost")}
+            ${solved ? btn("Reopen", "reopenTicket", t.id, "btn-warn") : btn("Mark solved", "solve", t.id, "btn-ok")}
+            ${btn("Delete", "removeTicket", t.id, "btn-bad")}
+          </div>`
+        );
+      }).join("") || `<div class="empty">No complaints here.</div>`);
+  },
+
+  settings() {
+    const savedUpi = D.settings?.app?.upi || "";
+    return card(`<h3>Admin UPI ID (for rider commission payments)</h3>
+      <input id="upi" placeholder="e.g. yourname@ybl" value="${esc(savedUpi)}">
+      <button class="btn btn-full" data-a="upi">Save UPI ID</button>
+      <p>Shown inside Partner App bell icon so riders can pay their 10% commission directly to you.</p>`) +
+      card(`<h3>Auto-refresh &amp; Exports</h3>
+        <div class="btn-row">
+          ${btn(autoOn ? "Auto-refresh: ON (30s)" : "Auto-refresh: OFF", "toggleAuto", "", autoOn ? "btn-ok" : "btn-light")}
+          ${btn("Export Rides CSV", "exportRides", "", "btn-ghost")}
+          ${btn("Export Riders CSV", "exportRiders", "", "btn-ghost")}
+        </div>`) +
+      card(`<h3>Quick Links</h3>
+        <div class="btn-row">
+          <a class="btn btn-light" href="https://inferno-arc.github.io/RIDEZA/" target="_blank" rel="noopener">Open User App</a>
+          <a class="btn btn-light" href="https://inferno-arc.github.io/RIDEZA-PARTNER/" target="_blank" rel="noopener">Open Partner App</a>
+        </div>`) +
+      card(`<h3>Admin Account</h3>
+        ${row("Email", esc(adminUser?.email || "—"))}
+        ${row("UID", esc(adminUser?.uid || "—"))}
+        <button class="btn btn-bad btn-full" data-a="logout">Sign out</button>`);
+  }
+};
+
+/* ===== Render ===== */
+function show() {
+  if (!adminUser) return;
+  $("#topbar").hidden = false;
+  $("#nav").hidden = false;
+  $("#admin-email").textContent = adminUser.email || adminUser.uid;
+
+  const waiting = riderIds().filter(id => !rider(id).approved && !rider(id).suspended).length;
+  const openT = Object.values(D.supportTickets || {}).filter(t => t.status !== "Solved").length;
+  const liveCount = allBookings().filter(b => OPEN_STATUS.includes(b.status)).length;
+  const countFor = (k) => k === "riders" ? waiting : k === "complaints" ? openT : k === "rides" ? liveCount : 0;
+
+  $("#nav").innerHTML = TABS.map(([k, label]) => {
+    const c = countFor(k);
+    return `<button class="${tab === k ? "on" : ""}" data-a="tab" data-id="${k}">${label}${c ? `<span class="pill-count">${c}</span>` : ""}</button>`;
+  }).join("");
+
+  const warn = denied.length ? `<div class="warn-bar">Rules blocked: ${esc(denied.join(", "))}</div>` : "";
+  $("#page").innerHTML = warn + (pages[tab]?.() || `<div class="empty">Nothing here yet.</div>`);
+  couponPrepick = null;
+}
+
+/* ===== Messaging Helper ===== */
+async function sendMessage(to, text, alsoNotifyRider = false) {
+  await addDoc(collection(db, "messages"), { to, text, createdAt: serverTimestamp() });
+  if (alsoNotifyRider && !["riders", "customers"].includes(to)) {
+    try {
+      await addDoc(collection(db, "notifications"), {
+        driverId: to,
+        title: "RIDEZA Admin",
+        text,
+        createdAt: serverTimestamp()
+      });
+    } catch {}
+  }
+}
+
+/* ===== Rider Approve / Reject (backs up base64 photos first) ===== */
+async function decide(id, word, approved) {
+  const docs = D.driverDocuments?.[id] || {}, batch = writeBatch(db);
+  const images = Object.fromEntries(SHOTS.filter(k => isImg(docs[k])).map(k => [k, docs[k]]));
+  if (Object.keys(images).length) batch.set(doc(db, "driverUploads", id), images, { merge: true });
+  batch.set(doc(db, "driverDocuments", id), Object.fromEntries(DOCS.map(k => [k, word])), { merge: true });
+  batch.set(doc(db, "drivers", id), { approved }, { merge: true });
+  await batch.commit();
+}
+
+/* ===== CSV Export ===== */
+const csvCell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+function downloadCsv(filename, headers, rows) {
+  const csv = [headers, ...rows].map(r => r.map(csvCell).join(",")).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+/* ===== Actions ===== */
+const actions = {
+  tab: (id) => { tab = id; show(); window.scrollTo(0, 0); },
+  quickWaiting: () => { riderFilter = "waiting"; tab = "riders"; show(); },
+  riderFilter: (id) => { riderFilter = id; show(); },
+  rideFilter: (id) => { rideFilter = id; show(); },
+  ticketFilter: (id) => { ticketFilter = id; show(); },
+  refresh: () => load(true),
+  tpl: (text) => { const el = $("#text"); if (el) el.value = text; },
+  togglePicks: (boxId) => {
+    const boxes = [...document.querySelectorAll(`#${boxId} .who`)];
+    const allChecked = boxes.every(b => b.checked);
+    boxes.forEach(b => b.checked = !allChecked);
+  },
+  toggleAuto: () => {
+    autoOn = !autoOn;
+    clearInterval(autoTimer);
+    if (autoOn) autoTimer = setInterval(() => load(true), 30000);
+    show();
+  },
+  couponFor: (id) => { couponPrepick = id; tab = "coupons"; show(); window.scrollTo(0, 0); },
+
+  rider(id) {
+    const now = D.driverDocuments?.[id] || {}, saved = D.driverUploads?.[id] || {}, r = rider(id);
+    const [st, cls] = rStatus(r);
+    const pics = SHOTS.map(k => {
+      const src = isImg(now[k]) ? now[k] : saved[k];
+      const lbl = isImg(now[k]) ? "New upload" : now[k] || "Not uploaded";
+      return `<div class="doc-item"><strong>${k.toUpperCase()}</strong> · ${esc(lbl)}${isImg(src) ? `<img src="${esc(src)}" data-zoom="1" alt="${k}">` : ""}</div>`;
+    }).join("");
+    const otherDocs = DOCS.slice(3).map(k => row(k.toUpperCase(), esc(now[k] || "Not uploaded"))).join("");
+    const paid = Object.values(D.payments || {})
+      .filter(p => p.driverId === id)
+      .sort((a, b) => toMs(b.at) - toMs(a.at))
+      .map(p => row(fmtDate(p.at), money(p.amount))).join("");
+
+    $("#page").innerHTML = btn("← Back to Riders", "tab", "riders", "btn-light") +
+      card(`<div class="card-head">
+          <div><h3>${esc(r.name)}</h3><div class="muted">${call(r.phone)}</div></div>
+          ${badge(st, cls)}
+        </div>
+        ${row("City", esc(r.city || "—"))}
+        ${row("Vehicle", esc([r.vehicle, r.brand, r.color].filter(Boolean).join(" · ") || "—"))}
+        ${row("Reg. Number", esc(r.number || "—"))}
+        ${row("UPI ID", esc(r.upi || "Not added"))}
+        ${row("Rating", `★ ${r.avgRating} (${r.ratedCount})`)}
+        <div class="btn-row">
+          ${btn("Approve", "approve", id, "btn-ok")}
+          ${btn("Reject", "reject", id, "btn-bad")}
+          ${btn(r.suspended ? "Unsuspend" : "Suspend", "suspend", id, "btn-warn")}
+          ${btn("Mark Paid", "paid", id, "btn-ok")}
+          ${btn("Message", "msg", id, "btn-ghost")}
+        </div>`) +
+      card(`<h3>Wallet Summary</h3>
+        ${row("Pending due", `<span style="color:${r.pending >= 100 ? "var(--red)" : "inherit"}">${money(r.pending)}</span>`)}
+        ${row("Total commission generated", money(r.generated))}
+        ${row("Total commission paid", money(r.paid))}`) +
+      card(`<h3>Documents (tap photo to zoom)</h3><div class="docs-grid">${pics}</div><div style="margin-top:8px">${otherDocs}</div>`) +
+      card(`<h3>Payment History</h3>${paid || `<p class="muted">No commission payments yet.</p>`}`) +
+      `<h3 style="margin:12px 4px 8px">Rider Rides</h3>` +
+      (ridesBy("driverId", id).map(renderRideCard).join("") || `<div class="empty">No rides yet.</div>`);
+    window.scrollTo(0, 0);
+  },
+
+  history(id) {
+    const c = customer(id);
+    $("#page").innerHTML = btn("← Back to Customers", "tab", "customers", "btn-light") +
+      card(`<h3>${esc(c.name)}</h3><p>${call(c.phone)}${c.email ? " · " + esc(c.email) : ""}</p>`) +
+      (ridesBy("customerId", id).map(renderRideCard).join("") || `<div class="empty">No rides yet.</div>`);
+    window.scrollTo(0, 0);
+  },
+
+  async approve(id) {
+    if (!confirm("Approve this rider? (Make sure you checked all documents.)")) return;
+    await decide(id, "Approved", true);
+    await sendMessage(id, "Your RIDEZA rider account is approved! You can now go online and accept rides.", true);
+    toast("Rider approved");
+    await load();
+  },
+
+  async reject(id) {
+    const why = prompt("Reason for rejection:");
+    if (!why) return;
+    await decide(id, "Rejected", false);
+    await sendMessage(id, "Your rider verification was rejected: " + why, true);
+    toast("Rider rejected");
+    await load();
+  },
+
+  async suspend(id) {
+    const on = !D.drivers?.[id]?.suspended;
+    if (!confirm(on ? "Suspend this rider?" : "Unsuspend this rider?")) return;
+    await setDoc(doc(db, "drivers", id), { suspended: on }, { merge: true });
+    await sendMessage(id, on ? "Your RIDEZA rider account has been suspended. Contact support." : "Your RIDEZA rider account is active again!", true);
+    toast(on ? "Rider suspended" : "Rider unsuspended");
+    await load();
+  },
+
+  async paid(id) {
+    const amount = Number(prompt("Commission amount received (₹):"));
+    if (!(amount > 0)) return;
+    const batch = writeBatch(db);
+    batch.set(doc(db, "driverWallets", id), { pending: increment(-amount), paid: increment(amount) }, { merge: true });
+    batch.set(doc(collection(db, "payments")), { driverId: id, amount, at: serverTimestamp() });
+    await batch.commit();
+    try {
+      await addDoc(collection(db, "commissionLedger"), { driverId: id, type: "payment", amount, createdAt: serverTimestamp() });
+    } catch {}
+    await sendMessage(id, `Payment received: ₹${amount} commission credited to your wallet. Thank you!`, true);
+    toast("Payment recorded");
+    await load();
+  },
+
+  async cancelRide(id) {
+    const why = prompt("Reason for cancelling this ride:", "Cancelled by admin");
+    if (!why) return;
+    await setDoc(doc(db, "bookings", id), { status: "Cancelled", cancelReason: why }, { merge: true });
+    const b = D.bookings?.[id];
+    if (b?.customerId) await sendMessage(b.customerId, "Your ride was cancelled by RIDEZA Admin: " + why);
+    if (b?.driverId) await sendMessage(b.driverId, "Ride cancelled by RIDEZA Admin: " + why, true);
+    toast("Ride cancelled");
+    await load();
+  },
+
+  async msg(id) {
+    const text = prompt("Message:");
+    if (!text?.trim()) return;
+    const isRider = !!(D.users?.[id] || D.drivers?.[id]);
+    await sendMessage(id, text.trim(), isRider);
+    toast("Message sent");
+    if (tab === "notify") await load();
+  },
+
+  async send(group) {
+    const text = $("#text").value.trim();
+    if (!text) return toast("Type a message first");
+    const targets = group === "both" ? ["riders", "customers"] : group === "picked" ? chosen() : [group];
+    if (!targets.length) return toast("Select at least one person");
+    for (const t of targets) {
+      const isRider = !["riders", "customers"].includes(t) && !!(D.users?.[t] || D.drivers?.[t]);
+      await sendMessage(t, text, isRider);
+    }
+    toast("Notification sent!");
+    await load();
+  },
+
+  async removeMsg(id) {
+    if (!confirm("Delete this sent notification?")) return;
+    await deleteDoc(doc(db, "messages", id));
+    toast("Deleted");
+    await load();
+  },
+
+  async coupon(group) {
+    const code = $("#code").value.trim().toUpperCase();
+    const off = Number($("#off").value);
+    const untilVal = $("#until").value;
+    const notifyCust = $("#c-notify").checked;
+    const until = untilVal ? new Date(untilVal) : null;
+    const to = group === "picked" ? chosen() : [null];
+    if (!/^[A-Z0-9]+$/.test(code) || !(off > 0)) return toast("Enter valid code & amount");
+    if (until && !(until > new Date())) return toast("Expiry time must be in the future");
+    if (!to.length) return toast("Select at least one customer");
+    for (const id of to) {
+      const data = { code, off, customerId: id };
+      if (until) data.expiresAt = until;
+      await setDoc(doc(db, "coupons", id ? code + "-" + id.slice(0, 6) : code), data);
+      if (notifyCust) await sendMessage(id || "customers", `New coupon ${code}: ₹${off} off! Check My Rewards.`);
+    }
+    toast("Coupon created!");
+    await load();
+  },
+
+  async removeCoupon(id) {
+    if (!confirm("Delete this coupon?")) return;
+    await deleteDoc(doc(db, "coupons", id));
+    toast("Coupon deleted");
+    await load();
+  },
+
+  async solve(id) {
+    await setDoc(doc(db, "supportTickets", id), { status: "Solved" }, { merge: true });
+    toast("Marked solved");
+    await load();
+  },
+
+  async reopenTicket(id) {
+    await setDoc(doc(db, "supportTickets", id), { status: "Open" }, { merge: true });
+    toast("Reopened");
+    await load();
+  },
+
+  async removeTicket(id) {
+    if (!confirm("Delete this complaint?")) return;
+    await deleteDoc(doc(db, "supportTickets", id));
+    toast("Deleted");
+    await load();
+  },
+
+  async upi() {
+    const v = $("#upi").value.trim();
+    if (v && !/^[\w.-]{2,}@[a-zA-Z]{2,}$/.test(v)) return toast("Enter a valid UPI ID");
+    await setDoc(doc(db, "settings", "app"), { upi: v }, { merge: true });
+    D.settings = D.settings || {};
+    D.settings.app = { ...(D.settings.app || {}), upi: v };
+    toast("UPI ID saved");
+  },
+
+  exportRides() {
+    const rows = allBookings().map(b => [
+      b.id, fmtDate(b.createdAt), b.status, b.vehicle, b.payment || "Cash",
+      b.pickup, b.drop, b.km, b.fare, b.commission || 0, b.rating || "",
+      customer(b.customerId).name, customer(b.customerId).phone,
+      b.driverName || (b.driverId ? rider(b.driverId).name : ""), b.driverPhone || "", b.driverUpi || ""
+    ]);
+    downloadCsv("rideza-rides.csv",
+      ["ID","Date","Status","Vehicle","Payment","Pickup","Drop","KM","Fare","Commission","Rating","Customer","Cust Phone","Rider","Rider Phone","Rider UPI"],
+      rows);
+  },
+
+  exportRiders() {
+    const rows = riderIds().map(id => {
+      const r = rider(id);
+      return [id, r.name, r.phone, rStatus(r)[0], r.city || "", r.vehicle || "", r.brand || "", r.number || "", r.upi || "", r.pending, r.paid, r.avgRating];
+    });
+    downloadCsv("rideza-riders.csv",
+      ["UID","Name","Phone","Status","City","Vehicle","Brand","Reg No","UPI ID","Pending Due","Total Paid","Avg Rating"],
+      rows);
+  },
+
+  async login() {
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: "select_account" });
+    try { await signInWithPopup(auth, provider); }
+    catch (e) {
+      if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") {
+        await signInWithRedirect(auth, provider);
+      } else toast(e.code || e.message);
+    }
+  },
+
+  async logout() {
+    clearInterval(autoTimer); autoOn = false;
+    await signOut(auth);
+  }
+};
+
+/* ===== Events ===== */
+document.addEventListener("click", async (e) => {
+  if (e.target.dataset.zoom) {
+    $("#img-full").src = e.target.src;
+    $("#img-modal").hidden = false;
+    return;
+  }
+  if (e.target.id === "img-modal") { $("#img-modal").hidden = true; return; }
+  const el = e.target.closest("[data-a]");
+  if (!el) return;
+  try { await actions[el.dataset.a](el.dataset.id); }
+  catch (err) { alert("Error: " + (err.code || err.message)); }
+});
+
+document.addEventListener("input", (e) => {
+  if (e.target.id === "q-rider") { qRider = e.target.value; $("#list-out").innerHTML = renderRidersList(); }
+  if (e.target.id === "q-ride") { qRide = e.target.value; $("#list-out").innerHTML = renderRidesList(); }
+  if (e.target.id === "q-cust") { qCust = e.target.value; $("#list-out").innerHTML = renderCustomersList(); }
+});
+
+/* ===== Login Screens ===== */
+const gIcon = `<svg width="20" height="20" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.5 12.27c0-.79-.07-1.54-.2-2.27H12v4.3h5.9a5.04 5.04 0 01-2.18 3.31v2.75h3.53c2.07-1.9 3.25-4.7 3.25-8.09z"/><path fill="#34A853" d="M12 23c2.95 0 5.42-.98 7.23-2.64l-3.53-2.75c-.98.66-2.23 1.05-3.7 1.05-2.85 0-5.26-1.92-6.12-4.5H2.23v2.84A11 11 0 0012 23z"/><path fill="#FBBC05" d="M5.88 14.16a6.6 6.6 0 010-4.32V7H2.23a11 11 0 000 10l3.65-2.84z"/><path fill="#EA4335" d="M12 5.34c1.6 0 3.04.55 4.18 1.63l3.13-3.13C17.42 2.09 14.95 1 12 1A11 11 0 002.23 7l3.65 2.84c.86-2.58 3.27-4.5 6.12-4.5z"/></svg>`;
+
+function showLoginScreen(err = "") {
+  $("#topbar").hidden = true;
+  $("#nav").hidden = true;
+  $("#page").innerHTML = `<div class="login-wrap"><div class="login-card">
+    <div class="mark">R</div>
+    <h2>RIDEZA Admin</h2>
+    <p>Sign in with the admin Google account to manage rides, riders, customers, coupons &amp; notifications.</p>
+    ${err ? `<p class="error">${esc(err)}</p>` : ""}
+    <button class="g-btn" data-a="login">${gIcon}<span>Sign in with Google</span></button>
+  </div></div>`;
+}
+
+getRedirectResult(auth).catch((e) => showLoginScreen(e.code || e.message));
+
+onAuthStateChanged(auth, (u) => {
+  if (!u) {
+    adminUser = null;
+    D = {};
+    showLoginScreen();
+    return;
+  }
+  if (u.uid !== ADMIN_UID) {
+    $("#topbar").hidden = true;
+    $("#nav").hidden = true;
+    $("#page").innerHTML = `<div class="login-wrap"><div class="login-card">
+      <div class="mark">!</div>
+      <h2>Access Denied</h2>
+      <p>This Google account (<b>${esc(u.email || u.uid)}</b>) is not the RIDEZA admin account.</p>
+      <button class="btn btn-bad btn-full" data-a="logout">Sign out</button>
+    </div></div>`;
+    return;
+  }
+  adminUser = u;
+  load();
+});
+</script>
+</body>
+</html>
